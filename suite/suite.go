@@ -1,3 +1,5 @@
+//go:build go1.25
+
 package suite
 
 import (
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -155,7 +158,7 @@ func Run(t *testing.T, suite TestingSuite) {
 	for i := 0; i < methodFinder.NumMethod(); i++ {
 		method := methodFinder.Method(i)
 
-		if !strings.HasPrefix(method.Name, "Test") {
+		if !strings.HasPrefix(method.Name, "Test") && !strings.HasPrefix(method.Name, "SyncTest") {
 			continue
 		}
 		// Apply -testify.m filter
@@ -180,36 +183,47 @@ func Run(t *testing.T, suite TestingSuite) {
 			run: func(t *testing.T) {
 				parentT := suite.T()
 				suite.SetT(t)
-				defer recoverAndFailOnPanic(t)
-				defer func() {
-					t.Helper()
 
-					r := recover()
+				f := func() {
+					defer recoverAndFailOnPanic(t)
+					defer func() {
+						t.Helper()
 
-					stats.end(method.Name, !t.Failed() && r == nil)
+						r := recover()
 
-					if afterTestSuite, ok := suite.(AfterTest); ok {
-						afterTestSuite.AfterTest(suiteName, method.Name)
+						stats.end(method.Name, !t.Failed() && r == nil)
+
+						if afterTestSuite, ok := suite.(AfterTest); ok {
+							afterTestSuite.AfterTest(suiteName, method.Name)
+						}
+
+						if tearDownTestSuite, ok := suite.(TearDownTestSuite); ok {
+							tearDownTestSuite.TearDownTest()
+						}
+
+						suite.SetT(parentT)
+						failOnPanic(t, r)
+					}()
+
+					if setupTestSuite, ok := suite.(SetupTestSuite); ok {
+						setupTestSuite.SetupTest()
+					}
+					if beforeTestSuite, ok := suite.(BeforeTest); ok {
+						beforeTestSuite.BeforeTest(methodFinder.Elem().Name(), method.Name)
 					}
 
-					if tearDownTestSuite, ok := suite.(TearDownTestSuite); ok {
-						tearDownTestSuite.TearDownTest()
-					}
+					stats.start(method.Name)
 
-					suite.SetT(parentT)
-					failOnPanic(t, r)
-				}()
-
-				if setupTestSuite, ok := suite.(SetupTestSuite); ok {
-					setupTestSuite.SetupTest()
-				}
-				if beforeTestSuite, ok := suite.(BeforeTest); ok {
-					beforeTestSuite.BeforeTest(methodFinder.Elem().Name(), method.Name)
+					method.Func.Call([]reflect.Value{reflect.ValueOf(suite)})
 				}
 
-				stats.start(method.Name)
-
-				method.Func.Call([]reflect.Value{reflect.ValueOf(suite)})
+				if strings.HasPrefix(method.Name, "SyncTest") {
+					synctest.Test(t, func(t *testing.T) {
+						f()
+					})
+				} else {
+					f()
+				}
 			},
 		}
 		tests = append(tests, test)
